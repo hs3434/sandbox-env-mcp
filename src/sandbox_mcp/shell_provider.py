@@ -90,27 +90,6 @@ class ShellProvider(ABC):
     def list_dir_command(self, dir_: str, limit: int = 50) -> str:
         """List file names in *dir_*, one per line, up to *limit* entries."""
 
-    # ---- Patch ----
-
-    @abstractmethod
-    def base64_decode_command(self, encoded: str) -> str:
-        """Return a command that decodes *encoded* (a base64 string) to
-        stdout.
-
-        The caller provides the pre-encoded text so no stdin piping is
-        needed.  Example (bash): ``echo 'aGVsbG8=' | base64 -d``
-        """
-
-    @abstractmethod
-    def patch_apply_command(self) -> str:
-        """Return a command that reads a unified-diff from stdin and
-        applies it with ``patch -p0`` semantics.
-
-        When the platform lacks ``patch`` (e.g. Windows), the command
-        should exit with code 2 so the caller falls back to the in-process
-        Python implementation.
-        """
-
     # ---- Search (ripgrep) ----
 
     @abstractmethod

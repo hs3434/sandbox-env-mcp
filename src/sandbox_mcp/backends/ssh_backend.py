@@ -519,6 +519,12 @@ class SSHBackend(Backend):
 
         target = self._targets.get(name)
         input_encoding = target.input_encoding if target is not None else "utf-8"
+        # bytes_written must reflect the caller's UTF-8 content, not the
+        # transport re-encoding.  (For GBK targets we re-encode so the
+        # remote console reads stdin correctly; PowerShell then writes
+        # the file back as UTF-8, so the on-disk size matches the
+        # original UTF-8 length.)
+        original_len = len(content)
         if input_encoding and input_encoding.lower() not in ("utf-8", "utf8"):
             content = content.decode("utf-8").encode(input_encoding, errors="replace")
 
@@ -557,4 +563,4 @@ class SSHBackend(Backend):
                 "stage": "write",
                 "error": err_msg,
             }
-        return {"status": "ok", "path": path, "bytes_written": len(content)}
+        return {"status": "ok", "path": path, "bytes_written": original_len}

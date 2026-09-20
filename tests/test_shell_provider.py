@@ -57,8 +57,13 @@ class TestBashShellProvider:
         assert "sed -n 5,24p" in cmd  # end_line = offset + limit - 1
 
     def test_cat_command(self, bash):
+        # Output base64 of raw file bytes (so the wire bytes are
+        # ASCII-safe regardless of the backend's output_encoding).
         cmd = bash.cat_command("/tmp/test.py")
-        assert cmd == "cat /tmp/test.py 2>/dev/null"
+        assert "base64 /tmp/test.py" in cmd
+        # Empty file → no output (matches previous behavior of cat
+        # on an empty file).
+        assert " -s " in cmd  # `-s` guard for empty files
 
     def test_cat_quotes_special_chars(self, bash):
         cmd = bash.cat_command("/tmp/my file.py")
@@ -91,15 +96,6 @@ class TestBashShellProvider:
         assert "PS1" in cmd
         assert "abc123" in cmd
         assert "SETUP_OK" in cmd
-
-    def test_base64_decode_command(self, bash):
-        cmd = bash.base64_decode_command("aGVsbG8=")
-        assert "base64 -d" in cmd
-        assert "aGVsbG8=" in cmd
-
-    def test_patch_apply_command(self, bash):
-        cmd = bash.patch_apply_command()
-        assert cmd == "patch -p0"
 
     def test_search_files_command(self, bash):
         cmd = bash.search_files_command("*.py", "/workspace", 100)
@@ -145,8 +141,20 @@ class TestPowerShellProvider:
         assert "Test-Path" in cmd
         assert "Get-Item" in cmd
         assert "Convert]::ToBase64String" in cmd
-        assert "Get-Content" in cmd
-        assert "Measure-Object -Line" in cmd
+        # Content must be raw file bytes via ReadAllBytes + base64
+        # (NOT Get-Content with -Encoding) so Python can do the real
+        # encoding detection.  Without this, un-BOMed UTF-8 was decoded
+        # as GBK on Chinese Windows and GBK files would be lost if
+        # Get-Content -Encoding UTF8 was hardcoded instead.
+        assert "ReadAllBytes" in cmd
+        assert "Get-Content" not in cmd
+        # No line counting in the shell — the whole file ships as raw
+        # bytes and Python does encoding detection, line counting and
+        # pagination.  (Counting here meant a second decode, and
+        # [Text.Encoding]::Latin1 is null on .NET Framework.)
+        assert "Measure-Object -Line" not in cmd
+        assert "Text.Encoding]" not in cmd
+        assert "GetEncoding" not in cmd
 
     def test_file_read_with_single_quote_in_path(self, ps):
         """Paths with single quotes get doubled."""
@@ -166,6 +174,13 @@ class TestPowerShellProvider:
         assert "Split-Path" in script
         assert "New-Item" in script
         assert "WriteAllText" in script
+        # Must use a UTF-8 encoder without BOM; the default
+        # [Text.Encoding]::UTF8 silently prepends EF BB BF to every
+        # write, which corrupts agent-authored text files (e.g.
+        # commit-message files where a leading U+FEFF became part of
+        # the message text).
+        assert "UTF8Encoding $false" in script
+        assert "[Text.Encoding]::UTF8," not in script
 
     def test_mkdir_command(self, ps):
         cmd = ps.mkdir_command("C:\\workspace\\sub")
@@ -173,23 +188,19 @@ class TestPowerShellProvider:
 
     def test_cat_command(self, ps):
         cmd = ps.cat_command("C:\\workspace\\app.py")
-        assert "Get-Content" in cmd
-        assert "2>$null" in cmd
+        # Output raw file bytes via ReadAllBytes + base64.  Python
+        # decodes with full encoding detection (BOM, UTF-8 strict,
+        # GBK fallback).  Replaces the previous Get-Content call that
+        # silently used [Console]::OutputEncoding (GBK on Chinese
+        # Windows) and garbled un-BOMed UTF-8 files.
+        assert "ReadAllBytes" in cmd
+        assert "Convert]::ToBase64String" in cmd
+        assert "Get-Content" not in cmd
 
     def test_list_dir_command(self, ps):
         cmd = ps.list_dir_command("C:\\workspace")
         assert "Get-ChildItem" in cmd
         assert "-Name" in cmd
-
-    def test_base64_decode_command(self, ps):
-        cmd = ps.base64_decode_command("aGVsbG8=")
-        assert "Convert]::FromBase64String" in cmd
-        assert "aGVsbG8=" in cmd
-
-    def test_patch_apply_command_falls_back(self, ps):
-        """Windows doesn't have patch; the command should exit 2."""
-        cmd = ps.patch_apply_command()
-        assert "exit 2" in cmd
 
     def test_search_files_command(self, ps):
         cmd = ps.search_files_command("*.py", "C:\\workspace", 100)

@@ -182,9 +182,14 @@ head_size = 5120          # 5 KB
 tail_size = 46080         # 45 KB
 
 [files]
-# Hard cap on file_read payload size (bytes).  Files larger than this
-# return a "too_large" status with a hint to use the shell tool.
-max_file_size = 51200     # 50 KB
+# Hard cap on read()/patch() payload size (bytes): both read whole
+# files into Python for decoding / line counting / patch application.
+# Files larger than this return a "too_large" status with a hint to
+# use the shell tool.
+max_file_size = 1048576    # 1 MB
+# file_write tool only: agent-supplied overwrites, capped tighter than
+# reads.  patch() ignores this and writes under max_file_size instead.
+write_max_file_size = 102400   # 100 KB
 max_line_length = 2000
 default_read_limit = 500
 max_read_limit = 2000

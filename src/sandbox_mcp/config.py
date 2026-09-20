@@ -270,7 +270,18 @@ class ShellConfig:
 
 @dataclass(frozen=True)
 class FilesConfig:
-    max_file_size: int = 51200
+    # read() and patch share this cap: both read whole files into
+    # Python for decoding/line-counting/patch-application.  1 MB keeps
+    # the full-file-over-base64 wire payload reasonable (a 1 MB file →
+    # ~1.4 MB base64), while still covering typical source/config
+    # files.  Larger files return a "too_large" status with a hint to
+    # use the shell tool.
+    max_file_size: int = 1048576  # 1 MB
+    # file_write tool only: overwrites are agent-supplied, so they're
+    # capped tighter (100 KB) than reads.  patch() overrides this with
+    # max_file_size when it writes (it already read the file under the
+    # larger cap, so refusing to write it back would be inconsistent).
+    write_max_file_size: int = 102400  # 100 KB
     max_line_length: int = 2000
     default_read_limit: int = 500
     max_read_limit: int = 2000
@@ -356,6 +367,7 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
         "shell_head_size": ("shell", "head_size", int),
         "shell_tail_size": ("shell", "tail_size", int),
         "files_max_file_size": ("files", "max_file_size", int),
+        "files_write_max_file_size": ("files", "write_max_file_size", int),
         "files_max_line_length": ("files", "max_line_length", int),
         "files_default_read_limit": ("files", "default_read_limit", int),
         "files_max_read_limit": ("files", "max_read_limit", int),

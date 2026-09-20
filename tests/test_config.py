@@ -109,6 +109,28 @@ def test_env_var_alone(monkeypatch):
     assert cfg.audit.log_path == "/tmp/audit.log"
 
 
+def test_files_write_max_file_size_env(monkeypatch):
+    monkeypatch.setenv("SANDBOX_MCP_FILES_WRITE_MAX_FILE_SIZE", "2048")
+    cfg = load()
+    assert cfg.files.write_max_file_size == 2048
+    assert cfg.files.max_file_size == 1048576  # read/patch cap unchanged
+
+
+def test_files_write_max_file_size_toml(monkeypatch, tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+[files]
+max_file_size = 2048
+write_max_file_size = 1024
+"""
+    )
+    monkeypatch.setenv("SANDBOX_MCP_CONFIG", str(cfg_file))
+    cfg = load()
+    assert cfg.files.max_file_size == 2048
+    assert cfg.files.write_max_file_size == 1024
+
+
 def test_unknown_keys_ignored(monkeypatch, tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(

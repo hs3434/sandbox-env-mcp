@@ -214,3 +214,7 @@ def test_write_file_reencodes_utf8_to_input_encoding(ssh_backend, gbk_probe):
     call = mock_run.call_args
     # UTF-8 bytes are reconciled to GBK so [Console]::In reads correctly.
     assert call.kwargs["input"] == "你好世界".encode("gbk")
+    # bytes_written reflects the ORIGINAL UTF-8 length, not the GBK
+    # re-encoding (the file is written back as UTF-8 on disk).
+    assert result["bytes_written"] == len("你好世界".encode())  # UTF-8
+    assert result["bytes_written"] != len("你好世界".encode("gbk"))

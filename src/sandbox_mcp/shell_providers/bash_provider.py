@@ -63,18 +63,16 @@ class BashShellProvider(ShellProvider):
     # ---- File utilities ----
 
     def cat_command(self, path: str) -> str:
-        return f"cat {shlex.quote(path)} 2>/dev/null"
+        # Output base64 of raw file bytes; Python decodes with full
+        # encoding detection (BOM, UTF-8 strict, GBK fallback).  This
+        # keeps the wire format consistent with the PowerShell
+        # provider so ``file_operations`` doesn't have to branch on
+        # provider type when decoding cat output.
+        p = shlex.quote(path)
+        return f"if [ -s {p} ]; then base64 {p}; fi"
 
     def list_dir_command(self, dir_: str, limit: int = 50) -> str:
         return f"ls -1 {shlex.quote(dir_)} 2>/dev/null | head -{limit}"
-
-    # ---- Patch ----
-
-    def base64_decode_command(self, encoded: str) -> str:
-        return f"echo {shlex.quote(encoded)} | base64 -d"
-
-    def patch_apply_command(self) -> str:
-        return "patch -p0"
 
     # ---- Search ----
 

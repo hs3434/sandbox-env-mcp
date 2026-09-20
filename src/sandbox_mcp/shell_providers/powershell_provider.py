@@ -50,19 +50,22 @@ class PowerShellProvider(ShellProvider):
 
     def file_read_command(self, path: str, offset: int, limit: int, max_size: int) -> str:
         p = self._esc(path)
-        end_line = offset + limit - 1
         return (
             f"$f='{p}'; "
             f"if(-not (Test-Path $f -PathType Leaf)){{exit 2}}; "
             f"$sz=(Get-Item $f).Length; Write-Output $sz; "
             f"if($sz -le {max_size}){{"
+            # Output raw file bytes via base64. PowerShell's Get-Content
+            # silently uses [Console]::OutputEncoding (GBK on Chinese
+            # Windows) which garbles un-BOMed UTF-8 files, and its
+            # -Encoding UTF8 fallback breaks GBK files.  ReadAllBytes +
+            # base64 keeps the wire bytes ASCII-safe (so the backend's
+            # output_encoding decode is a no-op) and lets Python do
+            # the real encoding detection and line counting.
             f"  $bytes=[IO.File]::ReadAllBytes($f); "
             f"  if($bytes.Length -ge 4096){{$head=$bytes[0..4095]}}else{{$head=$bytes}}; "
             f"  Write-Output ([Convert]::ToBase64String($head)); "
-            f"  $lines=Get-Content $f -TotalCount {end_line} | Select-Object -Skip {offset - 1}; "
-            f'  $txt=($lines -join "`n"); '
-            f"  Write-Output ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($txt))); "
-            f"  $lc=(Get-Content $f | Measure-Object -Line).Lines; Write-Output $lc"
+            f"  Write-Output ([Convert]::ToBase64String($bytes)); "
             f"}}"
         )
 
@@ -75,7 +78,14 @@ class PowerShellProvider(ShellProvider):
             f"New-Item -ItemType Directory -Path $dir -Force | Out-Null}}; "
             f'$tmp=Join-Path $dir ".sandbox_mcp_$(Get-Random)"; '
             f"$content=[Console]::In.ReadToEnd(); "
-            f"[IO.File]::WriteAllText($tmp, $content, [Text.Encoding]::UTF8); "
+            # New-Object Text.UTF8Encoding $false — *no* BOM.  The
+            # default [Text.Encoding]::UTF8 is equivalent to
+            # UTF8Encoding($true) in .NET, which silently prepends an
+            # EF BB BF BOM to every WriteAllText call.  That broke
+            # agent-written commit-message files where a leading U+FEFF
+            # became part of the actual message text.
+            f"$utf8NoBom=New-Object Text.UTF8Encoding $false; "
+            f"[IO.File]::WriteAllText($tmp, $content, $utf8NoBom); "
             f"Move-Item -Force $tmp $t; "
             f"Remove-Item -Force $tmp -ErrorAction SilentlyContinue; "
             f"Write-Output OK"
@@ -90,7 +100,16 @@ class PowerShellProvider(ShellProvider):
 
     def cat_command(self, path: str) -> str:
         p = self._esc(path)
-        return f"Get-Content '{p}' 2>$null"
+        # Output base64 of raw file bytes; Python decodes with full
+        # encoding detection (BOM, UTF-8 strict, GBK fallback).  This
+        # replaces the previous Get-Content call that silently used
+        # [Console]::OutputEncoding (GBK on Chinese Windows) and
+        # garbled un-BOMed UTF-8 files.
+        return (
+            f"try{{$b=[IO.File]::ReadAllBytes('{p}')}}"
+            f"catch{{$b=$null}}; "
+            f"if($b){{Write-Output ([Convert]::ToBase64String($b))}}"
+        )
 
     def list_dir_command(self, dir_: str, limit: int = 50) -> str:
         d = self._esc(dir_)
@@ -98,14 +117,6 @@ class PowerShellProvider(ShellProvider):
             f"Get-ChildItem '{d}' -Name -ErrorAction SilentlyContinue "
             f"| Select-Object -First {limit}"
         )
-
-    def base64_decode_command(self, encoded: str) -> str:
-        return (
-            f"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{self._esc(encoded)}'))"
-        )
-
-    def patch_apply_command(self) -> str:
-        return "patch -p0 2>$null; if($LASTEXITCODE -ne 0){exit 2}"
 
     def search_files_command(self, pattern: str, path: str, limit: int) -> str:
         p = self._esc(path)

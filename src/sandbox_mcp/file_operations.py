@@ -32,9 +32,10 @@ Design notes (see audit/permissions section of the design spec):
   bytes actually landed. Catches backend-specific persistence failures
   (truncated pipe, race with another process) that would otherwise
   return success-with-unchanged-disk.
-* Line endings and UTF-8 BOM are preserved when the on-disk file had
-  them, so round-tripping a CRLF Windows file through the agent does
-  not silently flip it to LF.
+* Writes normalise on-disk format to UTF-8 LF no BOM regardless of
+  what was there before, so every file written through this tool has
+  a predictable canonical form. Use file_read + manual diff/patch
+  (or git) if you need surgical, format-preserving edits.
 * Read sizes are bounded so a 100 MB log does not blow the model's
   context window in one shot.
 """
@@ -46,6 +47,7 @@ import difflib
 import json as _json
 import os
 import re
+from dataclasses import dataclass
 
 from sandbox_mcp.config import load as _load_config
 from sandbox_mcp.safety import check_path_safety
@@ -87,6 +89,53 @@ def _strip_bom(text: str) -> tuple[str, bool]:
     if text.startswith("\ufeff"):
         return text[1:], True
     return text, False
+
+
+_ENCODING_BOMS = (
+    b"\xef\xbb\xbf",  # UTF-8
+    b"\xff\xfe",  # UTF-16 LE
+    b"\xfe\xff",  # UTF-16 BE
+)
+
+
+def _has_bom_bytes(raw: bytes) -> bool:
+    """Whether ``raw`` starts with any text-encoding BOM."""
+    return any(raw.startswith(bom) for bom in _ENCODING_BOMS)
+
+
+def _decode_file_bytes(raw: bytes) -> tuple[str, str]:
+    """Decode raw file bytes, auto-detecting the encoding.
+
+    Returns ``(text, encoding_name)``.  The decoder tries, in order:
+
+    1. BOM-based detection (UTF-8, UTF-16 LE, UTF-16 BE).
+    2. Strict UTF-8 (succeeds for pure ASCII and valid UTF-8 with no
+       non-ASCII bytes that aren't well-formed UTF-8 sequences).
+    3. GBK (Chinese Windows fallback — common on Chinese-locale
+       Windows where files are saved in the system codepage without
+       a BOM).
+    4. UTF-8 with ``errors='replace'`` (last resort; never raises).
+
+    The decoder intentionally does NOT touch UTF-16 text after BOM
+    stripping.  UTF-16 is rare for files edited through sandbox-mcp,
+    but tools that produce them (e.g. some Windows editors) should
+    still decode correctly.
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8"), "utf-8"
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le"), "utf-16-le"
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be"), "utf-16-be"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gbk"), "gbk"
+    except UnicodeDecodeError:
+        pass
+    return raw.decode("utf-8", errors="replace"), "utf-8"
 
 
 _TERMINAL_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
@@ -253,6 +302,168 @@ def _unified_diff(old: str, new: str, filename: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class _DiffHunk:
+    """One ``@@`` block in a unified diff.
+
+    ``old_start`` and ``new_start`` are 1-indexed (matching unified-diff
+    convention); counts default to 1 when omitted in the header.
+    ``lines`` is a list of ``(op, content)`` tuples where ``op`` is
+    ``' '`` (context), ``'-'`` (removed), ``'+'`` (added), or ``'\\'``
+    (the "no newline at end of file" marker — treated as a no-op).
+    """
+
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class _FileDiff:
+    """One file in a unified diff: paths + hunks + new/delete flags."""
+
+    old_path: str
+    new_path: str
+    is_new_file: bool  # old is /dev/null
+    is_deleted_file: bool  # new is /dev/null
+    hunks: tuple[_DiffHunk, ...]
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def _parse_unified_diff(patch_text: str) -> list[_FileDiff]:
+    """Parse a unified diff into per-file hunks.
+
+    Handles the agent-typical case: ``--- a/path``, ``+++ b/path``,
+    one or more ``@@`` hunks with `` `` / ``-`` / ``+`` lines.  File
+    creation uses ``--- /dev/null``; deletion uses ``+++ /dev/null``.
+    The ``a/`` and ``b/`` prefixes common to ``git diff`` output are
+    stripped.
+
+    Lines that can't be parsed are silently skipped (the worst case
+    is a partial apply, which the per-file apply step will surface as
+    a "hunks don't match" error).
+    """
+    files: list[_FileDiff] = []
+    cur_file: _FileDiff | None = None
+    cur_hunks: list[_DiffHunk] | None = None
+
+    def _flush() -> None:
+        nonlocal cur_file, cur_hunks
+        if cur_file is not None:
+            files.append(
+                _FileDiff(
+                    old_path=cur_file.old_path,
+                    new_path=cur_file.new_path,
+                    is_new_file=cur_file.is_new_file,
+                    is_deleted_file=cur_file.is_deleted_file,
+                    hunks=tuple(cur_hunks or ()),
+                )
+            )
+        cur_file = None
+        cur_hunks = None
+
+    for line in patch_text.splitlines():
+        if line.startswith("--- "):
+            _flush()
+            old_path = line[4:].split("\t", 1)[0]
+            if old_path.startswith("a/"):
+                old_path = old_path[2:]
+            cur_file = _FileDiff(
+                old_path=old_path,
+                new_path="",
+                is_new_file=False,
+                is_deleted_file=False,
+                hunks=(),
+            )
+            cur_hunks = []
+        elif line.startswith("+++ ") and cur_file is not None:
+            new_path = line[4:].split("\t", 1)[0]
+            if new_path.startswith("b/"):
+                new_path = new_path[2:]
+            cur_file = _FileDiff(
+                old_path=cur_file.old_path,
+                new_path=new_path,
+                is_new_file=(cur_file.old_path == "/dev/null"),
+                is_deleted_file=(new_path == "/dev/null"),
+                hunks=(),
+            )
+        elif line.startswith("@@") and cur_hunks is not None:
+            m = _HUNK_HEADER_RE.match(line)
+            if not m:
+                continue
+            cur_hunks.append(
+                _DiffHunk(
+                    old_start=int(m.group(1)),
+                    old_count=int(m.group(2) or 1),
+                    new_start=int(m.group(3)),
+                    new_count=int(m.group(4) or 1),
+                    lines=[],
+                )
+            )
+        elif cur_hunks:
+            # Inside a hunk body.
+            if cur_hunks:
+                op = line[0] if line else ""
+                if op in (" ", "-", "+"):
+                    cur_hunks[-1].lines.append((op, line[1:]))
+                # Lines starting with "\\" are the "no newline at end
+                # of file" marker; the line content itself is the
+                # previous line's terminator info, which we don't need
+                # (we always normalize to LF on write).
+
+    _flush()
+    return files
+
+
+def _apply_hunks_to_lines(old_lines: list[str], hunks: tuple[_DiffHunk, ...]) -> list[str]:
+    """Apply ``hunks`` to ``old_lines`` (split on ``\\n``).
+
+    Returns the new line list.  Raises :class:`ValueError` if a hunk
+    doesn't match the expected old content at the expected position;
+    the caller surfaces that as a patch-failure error to the agent.
+    """
+    out: list[str] = []
+    old_idx = 0  # 0-based index into old_lines
+    for hunk in hunks:
+        # Skip lines until we reach hunk.old_start (1-indexed).
+        target = hunk.old_start - 1
+        if old_idx > target:
+            # Hunk overlaps previous content. Reject the patch — the
+            # caller should not pass overlapping hunks.
+            raise ValueError(
+                f"hunk @{hunk.old_start} overlaps with prior hunk at old line {old_idx + 1}"
+            )
+        while old_idx < target:
+            out.append(old_lines[old_idx])
+            old_idx += 1
+        for op, content in hunk.lines:
+            if op == " ":
+                if old_idx >= len(old_lines):
+                    raise ValueError(f"hunk @{hunk.old_start}: missing context line")
+                if old_lines[old_idx] != content:
+                    raise ValueError(
+                        f"hunk @{hunk.old_start}: context mismatch at line {old_idx + 1}"
+                    )
+                out.append(content)
+                old_idx += 1
+            elif op == "-":
+                if old_idx >= len(old_lines):
+                    raise ValueError(f"hunk @{hunk.old_start}: missing removal line")
+                if old_lines[old_idx] != content:
+                    raise ValueError(
+                        f"hunk @{hunk.old_start}: removal mismatch at line {old_idx + 1}"
+                    )
+                old_idx += 1
+            elif op == "+":
+                out.append(content)
+    out.extend(old_lines[old_idx:])
+    return out
+
+
 # ---- Search helpers -------------------------------------------------------
 
 _REGEX_NEWLINE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\n")
@@ -382,17 +593,36 @@ class FileOperations:
         if _is_image(path):
             return {"status": "image", "hint": "Image file. Use shell to inspect (e.g. `file`)."}
 
-        if len(out_lines) < 4:
-            # Head / sed / wc-l section missing — shouldn't happen if
+        if len(out_lines) < 3:
+            # Head / content section missing — shouldn't happen if
             # exit code was 0 and size was within bounds, but defensive.
             return self._suggest_similar_files(path, machine)
 
+        # Two wire formats coexist (providers are intentionally not
+        # unified here):
+        #   * bash:  4 lines — size, head, SED-PAGED content, wc-l
+        #             (total_lines comes from wc -l; the content is
+        #             already the requested page, so no slicing needed)
+        #   * powershell: 3 lines — size, head, WHOLE-FILE content
+        #             (Python counts lines and slices the page itself;
+        #             the shell does NOT re-decode bytes to count —
+        #             that was a second decode, and PowerShell's
+        #             [Text.Encoding]::Latin1 is null on .NET Framework)
         try:
             sample = base64.b64decode(out_lines[1])
             content_bytes = base64.b64decode(out_lines[2])
-            total_lines = int(out_lines[3].strip())
         except (ValueError, IndexError, Exception):
             return self._suggest_similar_files(path, machine)
+
+        bash_wire = len(out_lines) >= 4
+        total_lines: int | None
+        if bash_wire:
+            try:
+                total_lines = int(out_lines[3].strip())
+            except ValueError:
+                return self._suggest_similar_files(path, machine)
+        else:
+            total_lines = None
 
         if _is_binary_file(path, sample):
             return {
@@ -401,9 +631,27 @@ class FileOperations:
                 "error": "Binary file cannot be displayed as text.",
             }
 
-        text, _bom = _strip_bom(
-            _strip_terminal_fence_leaks(content_bytes.decode("utf-8", errors="replace"))
-        )
+        # Decode raw bytes with full encoding detection (BOM →
+        # strict UTF-8 → GBK fallback).  ``_decode_file_bytes`` strips
+        # any BOM internally, so the returned ``text`` never starts
+        # with U+FEFF.
+        text, file_encoding = _decode_file_bytes(content_bytes)
+        text = _strip_terminal_fence_leaks(text)
+
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            # Trailing newline produces a phantom empty line.
+            lines = lines[:-1]
+
+        if bash_wire:
+            # Content is already the requested page; number it from
+            # offset (line 1 of the page == file line `offset`).
+            page = lines
+            assert total_lines is not None  # bash wire always sets it
+        else:
+            # Whole-file content: compute total lines, slice the page.
+            total_lines = len(lines)
+            page = lines[offset - 1 : offset - 1 + limit]
 
         truncated = total_lines > end_line
         hint = None
@@ -415,14 +663,13 @@ class FileOperations:
         elif total_lines > 0 and end_line >= total_lines:
             hint = f"(End of file - total {total_lines} lines)"
 
-        lines = text.split("\n")
         max_line_len = cfg.max_line_length
         numbered = [
             (
                 LINE_FMT.format(n=offset + i, line=line[:max_line_len])
                 + ("... [truncated]" if len(line) > max_line_len else "")
             )
-            for i, line in enumerate(lines)
+            for i, line in enumerate(page)
         ]
         result = {
             "status": "ok",
@@ -433,23 +680,8 @@ class FileOperations:
             "truncated": truncated,
             "hint": hint,
             "output": "\n".join(numbered) + ("\n" if numbered else ""),
+            "file_encoding": file_encoding,
         }
-
-        # Detect encoding mismatch: compare raw bytes against displayed text.
-        # sample comes from [IO.File]::ReadAllBytes (raw on-disk bytes);
-        # text comes from Get-Content (system default encoding on Windows).
-        # If they disagree, the file encoding does not match the system codepage.
-        try:
-            raw_start = _strip_bom(_strip_terminal_fence_leaks(sample.decode("utf-8")))[0]
-        except UnicodeDecodeError:
-            raw_start = None
-        if raw_start is not None and raw_start != text[: len(raw_start)]:
-            result["encoding_hint"] = (
-                "Displayed content may be garbled: the file appears to use "
-                "UTF-8 encoding, but the remote system's default codepage "
-                "is different.  Consider setting the system to UTF-8 "
-                "(chcp 65001) or re-reading with the shell tool."
-            )
 
         _attach_safety_advisory(result, advisory)
         return result
@@ -475,14 +707,61 @@ class FileOperations:
 
     # ---- write ----
 
-    def write(self, path: str, content: str, machine: str) -> dict:
+    def write(
+        self,
+        path: str,
+        content: str,
+        machine: str,
+        max_size: int | None = None,
+    ) -> dict:
+        """Overwrite ``path`` with ``content`` as UTF-8 LF, no BOM.
+
+        This is intentionally a *raw overwrite*: no probing of the
+        existing file, no preservation of its BOM, no normalisation of
+        its line endings.  Every file written via this tool ends up as
+        the same canonical form (``UTF-8, LF, no BOM``) regardless of
+        what was there before, which keeps the on-disk format
+        predictable for agents and downstream tools (git diff stays
+        minimal, editors that key off BOM behave consistently, etc.).
+
+        ``max_size`` defaults to ``[files] write_max_file_size``
+        (100 KB) for direct file_write calls.  ``patch()`` passes
+        ``[files] max_file_size`` (1 MB) instead: it already read the
+        whole file under the larger cap, so refusing to write it back
+        would be inconsistent.
+
+        If the on-disk format matters for a given file (e.g. editing a
+        CRLF PowerShell script and keeping CRLF), use ``file_patch``
+        instead, which does string-replacement without rewriting the
+        rest of the file.
+        """
         advisory = check_path_safety(path)
         ext = os.path.splitext(path)[1].lower()
 
-        # Pre-write fail-closed gate for structured formats. The shim
-        # for line-ending / BOM preservation has not run yet — lint the
-        # raw ``content`` so a malformed BOM-laden file does not produce a
-        # spurious parse error.
+        # Size gate before any I/O.  Compute the exact bytes we'd write
+        # (same canonicalisation as below) so the limit applies to what
+        # actually lands on disk.
+        normalised = content.replace("\r\n", "\n")
+        if normalised and not normalised.endswith("\n"):
+            normalised += "\n"
+        write_bytes = normalised.encode("utf-8")
+        limit = _files_cfg().write_max_file_size if max_size is None else max_size
+        if len(write_bytes) > limit:
+            return {
+                "status": "too_large",
+                "path": path,
+                "file_size": len(write_bytes),
+                "max_file_size": limit,
+                "hint": (
+                    f"Write is {len(write_bytes)} bytes; exceeds the "
+                    f"configured limit of {limit}. File was NOT created "
+                    "or modified. Use the shell tool for larger files."
+                ),
+            }
+
+        # Pre-write fail-closed gate for structured formats.  Lints the
+        # raw ``content`` so a malformed BOM-laden file does not produce
+        # a spurious parse error from the post-write check.
         linter = _LINTERS_INPROC.get(ext) if ext in _FAIL_CLOSED_INPROC_EXTS else None
         if linter is not None:
             ok, err = linter(content)
@@ -497,28 +776,11 @@ class FileOperations:
                     ),
                 }
 
-        # Probe on-disk file (best-effort) so we can preserve its line
-        # ending and BOM. ``cat`` may fail for non-existent files; that
-        # is fine — no existing file means no preservation needed.
-        cat_result = self._backend.exec_oneoff(machine, self._provider.cat_command(path))
-        pre_content = ""
-        has_pre_bom = False
-        if cat_result.get("exit_code") == 0 and cat_result.get("output"):
-            pre_content, has_pre_bom = _strip_bom(cat_result["output"])
-
-        original_ending = _detect_line_ending(pre_content) if pre_content else "\n"
-        if original_ending == "\r\n":
-            content_to_write = _normalize_line_endings(content, "\r\n")
-        else:
-            content_to_write = content
-
-        # Restore BOM if the original file had one.
-        if has_pre_bom and not content_to_write.startswith("\ufeff"):
-            content_to_write = "\ufeff" + content_to_write
-
-        # Backend.write_file handles atomicity and transport (Docker's
-        # put_archive, or base64-over-stdin for SSH).
-        write_bytes = content_to_write.encode("utf-8")
+        # UTF-8, LF, no BOM, exactly one trailing newline (POSIX text-file
+        # convention).  ``normalised``/``write_bytes`` were already computed
+        # above for the size gate; reuse them here.
+        # Backend.write_file handles atomicity and transport
+        # (Docker's put_archive, or base64-over-stdin for SSH).
         write_result = _atomic_write(self._backend, machine, path, write_bytes)
         if write_result.get("status") != "ok":
             return {
@@ -540,12 +802,16 @@ class FileOperations:
                 "stage": "verify",
                 "error": "could not re-read file after write",
             }
-        actual = verify.get("output") or ""
-        # Get-Content (without -Raw) emits each line with a \r\n
-        # terminator, even the last one.  Normalise CRLF→LF and strip
-        # trailing whitespace so the comparison is line-ending agnostic.
-        actual_norm = _strip_bom(actual.replace("\r\n", "\n").rstrip("\n"))[0]
-        expected_norm = _strip_bom(content_to_write.replace("\r\n", "\n").rstrip("\n"))[0]
+        # ``cat_command`` returns base64 of raw bytes; decode via the
+        # same encoding pipeline so the comparison isn't tripped up by
+        # GBK-vs-UTF-8 mismatch on the verify path.
+        verify_raw = base64.b64decode(verify.get("output") or "")
+        actual, _enc = _decode_file_bytes(verify_raw)
+        # Normalise both sides: LF, no BOM, no trailing newlines.  Any
+        # trailing newline the agent didn't write shouldn't fail the
+        # verify round-trip.
+        actual_norm = actual.replace("\r\n", "\n").rstrip("\n")
+        expected_norm = content.replace("\r\n", "\n").rstrip("\n")
         if actual_norm != expected_norm:
             return {
                 "status": "error",
@@ -589,78 +855,196 @@ class FileOperations:
             return self._patch_apply(machine, patch)
         return {"status": "error", "error": f"Unknown patch mode: {mode}"}
 
+    def _read_file_text(self, machine: str, path: str) -> tuple[str, str | None]:
+        """Return ``(status, text)`` for ``path``'s full decoded text.
+
+        ``status`` is ``"ok"`` (text is the LF-normalised decoded
+        content), ``"not_found"`` (unreadable / missing), or
+        ``"too_large"`` (bigger than ``[files] max_file_size``).  On
+        non-``"ok"`` statuses ``text`` is None.
+
+        Uses the same raw-bytes-over-base64 + encoding-detection
+        pipeline as ``read()``/``cat_command``.  Line endings are
+        normalised to LF so hunks written with LF match files stored
+        with CRLF (the write side always emits LF anyway).
+        """
+        result = self._backend.exec_oneoff(machine, self._provider.cat_command(path))
+        if result.get("exit_code") not in (0, None):
+            return "not_found", None
+        raw = base64.b64decode(result.get("output") or "")
+        if len(raw) > _files_cfg().max_file_size:
+            return "too_large", None
+        text, _enc = _decode_file_bytes(raw)
+        return "ok", text.replace("\r\n", "\n")
+
     def _patch_replace(
         self, machine: str, path: str, old_string: str, new_string: str, replace_all: bool
     ) -> dict:
-        advisory = check_path_safety(path)
-        result = self._backend.exec_oneoff(machine, self._provider.cat_command(path))
-        if result.get("exit_code") not in (0, None):
-            return {"status": "not_found", "path": path}
-        original, original_bom = _strip_bom(result.get("output") or "")
-        ending = _detect_line_ending(original) if original else "\n"
-        old_norm = _normalize_line_endings(old_string, ending) if old_string else old_string
-        new_norm = _normalize_line_endings(new_string, ending) if new_string else new_string
+        """Replace ``old_string`` → ``new_string`` in ``path``; rewrite
+        the whole file as UTF-8 LF, no BOM.
 
-        count = original.count(old_norm)
+        Mirrors ``write()``: the on-disk format is *normalised* to
+        UTF-8 LF no BOM regardless of what was there before, even if
+        only one line was touched.  Use ``file_read`` + ``file_write``
+        if you need surgical, format-preserving edits.
+        """
+        advisory = check_path_safety(path)
+        status, original = self._read_file_text(machine, path)
+        if status == "not_found":
+            return {"status": "not_found", "path": path}
+        if status == "too_large":
+            return {
+                "status": "too_large",
+                "path": path,
+                "max_file_size": _files_cfg().max_file_size,
+                "hint": "File exceeds max_file_size; use the shell tool to edit it.",
+            }
+        assert original is not None  # status == "ok"
+
+        count = original.count(old_string)
         fuzzy = False
         if count == 0 and "\n" not in old_string:
-            match = difflib.get_close_matches(old_norm, original.splitlines(), n=1, cutoff=0.6)
+            match = difflib.get_close_matches(old_string, original.splitlines(), n=1, cutoff=0.6)
             if match:
-                old_norm = match[0]
-                count = original.count(old_norm)
+                old_string = match[0]
+                count = original.count(old_string)
                 fuzzy = True
         if count == 0:
             return {"status": "error", "error": "old_string not found"}
         if count > 1 and not replace_all:
             return {"status": "error", "error": f"Multiple matches ({count}); set replace_all=true"}
-        replaced = original.replace(old_norm, new_norm)
+        replaced = original.replace(old_string, new_string)
         diff = _unified_diff(original, replaced, path)
 
-        # Restore BOM if the original had one and preserve the detected
-        # line ending.
-        full_content = ("\ufeff" if original_bom else "") + replaced
-        if ending == "\r\n" and not full_content.endswith("\r\n"):
-            full_content += "\r\n"
-        elif ending == "\n" and not full_content.endswith("\n"):
-            full_content += "\n"
-
-        write_bytes = full_content.encode("utf-8")
-        write_result = _atomic_write(self._backend, machine, path, write_bytes)
+        # Reuse write(): same UTF-8 LF no BOM normalisation, atomic
+        # write, post-write verification and (for structured formats)
+        # lint gate as a direct file_write.  Pass max_file_size (not
+        # write_max_file_size) — the file was already read under the
+        # larger cap above, so the write-back uses the same limit.
+        write_result = self.write(path, replaced, machine, max_size=_files_cfg().max_file_size)
         if write_result.get("status") != "ok":
             return {
                 "status": "error",
-                "stage": "write",
-                "error": (
-                    write_result.get("error") or write_result.get("output") or "patch write failed"
-                ),
+                "stage": write_result.get("stage", "write"),
+                "error": write_result.get("error") or "patch write failed",
             }
-
-        # Post-write verification.
-        verify = self._backend.exec_oneoff(machine, self._provider.cat_command(path))
-        if verify.get("exit_code") not in (0, None):
-            return {"status": "error", "error": "post-patch re-read failed"}
-        actual = verify.get("output") or ""
-        expected = full_content
-        if ending == "\r\n":
-            expected = expected.replace("\r\n", "\n").replace("\n", "\r\n")
-        if _strip_bom(actual)[0] != _strip_bom(expected)[0]:
-            return {"status": "error", "error": "patch did not persist"}
 
         result = {"status": "ok", "path": path, "matches": count, "fuzzy": fuzzy, "diff": diff}
         _attach_safety_advisory(result, advisory)
         return result
 
     def _patch_apply(self, machine: str, patch_text: str) -> dict:
+        """Apply a unified-diff ``patch_text`` to one or more files.
+
+        The patch is parsed and applied entirely in Python — no
+        dependency on the host's ``patch`` binary (which isn't
+        installed on Windows by default).  Each affected file is read
+        via the shared read pipeline (``_read_file_text``) and written
+        back through ``write()``, so output is always the same
+        canonical UTF-8 LF, no BOM form as ``file_write`` /
+        ``file_patch(mode="replace")``.
+        """
         if not patch_text.strip():
             return {"status": "error", "error": "patch is empty"}
-        encoded = base64.b64encode(patch_text.encode("utf-8")).decode("ascii")
-        decode = self._provider.base64_decode_command(encoded)
-        apply = self._provider.patch_apply_command()
-        cmd = f"{decode} | {apply}"
-        result = self._backend.exec_oneoff(machine, cmd)
-        if result.get("exit_code") not in (0, None):
-            return {"status": "error", "error": result.get("stderr") or "patch failed"}
-        return {"status": "ok"}
+        try:
+            file_diffs = _parse_unified_diff(patch_text)
+        except Exception as exc:
+            return {"status": "error", "error": f"could not parse patch: {exc}"}
+        if not file_diffs:
+            return {"status": "error", "error": "patch contained no files"}
+
+        results: list[dict] = []
+        for fd in file_diffs:
+            # Deletions: refuse.  Sandbox-mcp is a content-edit tool,
+            # not a VCS — silently removing files would be surprising.
+            if fd.is_deleted_file:
+                results.append(
+                    {
+                        "path": fd.old_path,
+                        "status": "error",
+                        "error": (
+                            "patch attempts to delete a file; sandbox-mcp does not delete files"
+                        ),
+                    }
+                )
+                continue
+
+            path = fd.new_path or fd.old_path
+            if not fd.hunks:
+                results.append(
+                    {
+                        "path": path,
+                        "status": "error",
+                        "error": "patch contains no hunks for this file",
+                    }
+                )
+                continue
+
+            if fd.is_new_file:
+                # New file: content is built purely from the patch's
+                # "+" (and context " ") lines.
+                new_lines = [
+                    content for hunk in fd.hunks for op, content in hunk.lines if op in ("+", " ")
+                ]
+                new_text = "\n".join(new_lines)
+            else:
+                status, original = self._read_file_text(machine, path)
+                if status == "not_found":
+                    results.append(
+                        {
+                            "path": path,
+                            "status": "error",
+                            "error": f"cannot read {path} for patch",
+                        }
+                    )
+                    continue
+                if status == "too_large":
+                    results.append(
+                        {
+                            "path": path,
+                            "status": "error",
+                            "error": (
+                                f"{path} exceeds max_file_size; use the shell tool to edit it"
+                            ),
+                        }
+                    )
+                    continue
+                assert original is not None  # status == "ok"
+                old_lines = original.split("\n")
+                if original.endswith("\n"):
+                    old_lines = old_lines[:-1]
+                try:
+                    new_lines = _apply_hunks_to_lines(old_lines, fd.hunks)
+                except ValueError as exc:
+                    results.append({"path": path, "status": "error", "error": f"{path}: {exc}"})
+                    continue
+                new_text = "\n".join(new_lines)
+
+            # Reuse write(): canonical UTF-8 LF no BOM, atomic write,
+            # post-write verification, and (for structured formats) the
+            # same lint gate as a direct file_write.  Pass max_file_size
+            # (not write_max_file_size) — we already read the file under
+            # the larger cap, so the write-back must use the same limit.
+            write_result = self.write(path, new_text, machine, max_size=_files_cfg().max_file_size)
+            if write_result.get("status") != "ok":
+                results.append(
+                    {
+                        "path": path,
+                        "status": "error",
+                        "error": write_result.get("error") or "write failed",
+                    }
+                )
+                continue
+            results.append({"path": path, "status": "ok"})
+
+        # Aggregate: overall ok only if every file succeeded.
+        if any(r.get("status") != "ok" for r in results):
+            return {
+                "status": "error",
+                "error": "patch failed for one or more files",
+                "files": results,
+            }
+        return {"status": "ok", "files": results}
 
     # ---- search ----
 
