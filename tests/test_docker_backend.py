@@ -1254,6 +1254,36 @@ def test_docker_diff_empty_returns_empty_groups(docker_backend, mock_client):
     assert result["summary"] == {"added": 0, "changed": 0, "deleted": 0}
 
 
+def test_docker_diff_summary_mode_drops_paths(docker_backend, mock_client):
+    """summary=True returns counts only — empty path lists, no explosion
+    for containers with tens of thousands of changed paths."""
+    container = mock_client.containers.get.return_value
+    container.diff.return_value = [
+        {"Path": f"/workspace/file{i}", "Kind": 1} for i in range(30_000)
+    ]
+
+    result = docker_backend.diff("dev", summary=True)
+
+    assert result["changes"] == {"A": [], "C": [], "D": []}
+    assert result["summary"]["added"] == 30_000
+
+
+def test_docker_diff_limit_caps_paths_and_flags_truncation(docker_backend, mock_client):
+    """limit=N caps the per-kind path list and marks truncated=True so
+    the agent can re-call with a higher limit (or summary=True) if it
+    needs to see the full list."""
+    container = mock_client.containers.get.return_value
+    container.diff.return_value = [
+        {"Path": f"/workspace/file{i:05d}", "Kind": 1} for i in range(100)
+    ]
+
+    result = docker_backend.diff("dev", limit=5)
+
+    assert len(result["changes"]["A"]) == 5
+    assert result["summary"]["added"] == 100  # counts are still total
+    assert result["truncated"] is True
+
+
 def test_docker_diff_container_not_found(docker_backend, mock_client):
     from docker.errors import NotFound as DockerNotFound
 

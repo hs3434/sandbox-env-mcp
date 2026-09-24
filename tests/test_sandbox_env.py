@@ -583,8 +583,59 @@ def test_docker_diff_dispatches_to_backend(sandbox_env):
 
     result = sandbox_env.dispatch("docker_diff", {"machine": "dev"})
 
-    backend.diff.assert_called_once_with("dev")
+    backend.diff.assert_called_once_with("dev", summary=False, limit=None)
     assert "changes" in result
+
+
+def test_docker_diff_forwards_summary_and_limit(sandbox_env):
+    """docker_diff passes summary=true and limit=N through to the backend
+    so callers can ask for counts-only or cap the path list explosion."""
+    from sandbox_mcp.backends.docker_backend import DockerBackend
+
+    backend = MagicMock(spec=DockerBackend)
+    backend.diff.return_value = {
+        "changes": {"A": [], "C": [], "D": []},
+        "summary": {"added": 30000, "changed": 0, "deleted": 0},
+    }
+    sandbox_env._machines.resolve_machine.return_value = "dev"
+    sandbox_env._machines.get_backend.return_value = backend
+
+    result = sandbox_env.dispatch("docker_diff", {"machine": "dev", "summary": True, "limit": 100})
+
+    backend.diff.assert_called_once_with("dev", summary=True, limit=100)
+    assert result["summary"]["added"] == 30000
+
+
+def test_docker_run_rejects_unsupported_params(sandbox_env):
+    """cmd / env / ports / workdir are not honoured by docker_run — the
+    handler rejects them explicitly instead of silently dropping them
+    (the agent should see an error, not a container that ignored half
+    its arguments)."""
+    result = sandbox_env.dispatch(
+        "docker_run",
+        {"name": "dev", "image": "python:3.12", "purpose": "t", "cmd": "echo hi"},
+    )
+    assert "error" in result
+    assert "cmd" in result["error"]
+    sandbox_env._machines.register.assert_not_called()
+
+
+def test_docker_remove_rejects_name_param(sandbox_env):
+    """docker_remove only accepts ``machine``; passing ``name`` (a typo
+    for ``machine`` or a leftover from docker_run semantics) used to be
+    silently ignored — now the agent gets an explicit error so it cannot
+    delete the wrong container by mistake."""
+    from sandbox_mcp.backends.docker_backend import DockerBackend
+
+    backend = MagicMock(spec=DockerBackend)
+    sandbox_env._machines.resolve_machine.return_value = "admin"
+    sandbox_env._machines.get_backend.return_value = backend
+
+    result = sandbox_env.dispatch("docker_remove", {"machine": "admin", "name": "xxx"})
+
+    assert "error" in result
+    assert "name" in result["error"]
+    backend.remove.assert_not_called()
 
 
 def test_docker_stats_dispatches_to_backend(sandbox_env):

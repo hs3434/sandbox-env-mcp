@@ -912,12 +912,23 @@ class DockerBackend(Backend):
         truncated = line_count >= tail
         return {"logs": text, "truncated": truncated}
 
-    def diff(self, name: str) -> dict:
+    def diff(self, name: str, *, summary: bool = False, limit: int | None = None) -> dict:
         """Filesystem changes vs the container's image, grouped A/C/D.
 
         docker SDK ``Container.diff()`` returns
         ``[{"Path": str, "Kind": int}, ...]`` where Kind is
         ``0=Modified``, ``1=Added``, ``2=Deleted``.
+
+        ``summary=True`` returns only the counts (empty path lists) —
+        use this to peek at the size of a layer without paying for the
+        full path dump, which can be 2MB+ on containers with tens of
+        thousands of changed paths.
+
+        ``limit=N`` caps each per-kind path list at ``N`` entries and
+        adds ``truncated: True`` to the response so the agent can
+        re-call with a higher limit (or ``summary=True``) if it needs
+        the full list.  The summary counts always reflect the full
+        container diff.
         """
         docker = _docker_module()
         try:
@@ -941,10 +952,29 @@ class DockerBackend(Backend):
         changed.sort()
         deleted.sort()
 
-        return {
-            "changes": {"A": added, "C": changed, "D": deleted},
-            "summary": {"added": len(added), "changed": len(changed), "deleted": len(deleted)},
+        total_added, total_changed, total_deleted = len(added), len(changed), len(deleted)
+        truncated = False
+        if not summary and limit is not None and limit >= 0:
+            truncated = len(added) > limit or len(changed) > limit or len(deleted) > limit
+            added = added[:limit]
+            changed = changed[:limit]
+            deleted = deleted[:limit]
+
+        result = {
+            "changes": (
+                {"A": added, "C": changed, "D": deleted}
+                if not summary
+                else {"A": [], "C": [], "D": []}
+            ),
+            "summary": {
+                "added": total_added,
+                "changed": total_changed,
+                "deleted": total_deleted,
+            },
         }
+        if truncated:
+            result["truncated"] = True
+        return result
 
     def history(self, image: str) -> dict:
         """Layer-by-layer build history for a single image.

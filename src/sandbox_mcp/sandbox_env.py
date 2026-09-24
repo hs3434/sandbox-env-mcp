@@ -92,7 +92,13 @@ DOCKER_HELP_RESPONSE = {
                 "/share/<peer>/ is ro — write artefacts for others under "
                 "/share/<your-name>/. "
                 "Admin: when name matches [docker] admin_machine, also "
-                "mounts /host (rw) for cross-machine inspection."
+                "mounts /host (rw) for cross-machine inspection. "
+                "Unsupported params (rejected with an error, not silently "
+                "dropped): cmd, env, ports, workdir, name (use image's "
+                "CMD/ENTRYPOINT for cmd; env is sensitive; host port "
+                "mappings would undo the network isolation; workdir is "
+                "fixed at /workspace; docker_run names the container, it "
+                "does not take a separate 'name' selector)."
             ),
             "required": {"name": "string", "image": "string", "purpose": "string"},
             "optional": {
@@ -267,7 +273,13 @@ DOCKER_HELP_RESPONSE = {
         {
             "action": "docker_remove",
             "summary": "Stop and remove container (closes its shells).",
-            "description": ("Stop and remove container. Closes all shells for the machine."),
+            "description": (
+                "Stop and remove container. Closes all shells for the machine. "
+                "Takes ``machine`` only — there is no separate ``name`` selector "
+                "(passing ``name=`` returns an explicit error so a typo cannot "
+                "silently delete the wrong container; ``docker_remove`` resolves "
+                "``machine`` directly)."
+            ),
             "required": {"machine": "string"},
             "returns": {
                 "machine": "string",
@@ -356,12 +368,29 @@ DOCKER_HELP_RESPONSE = {
             "description": (
                 "Filesystem changes vs the container's image, grouped by "
                 "kind: A (added), C (changed), D (deleted).  Useful before "
-                "docker_commit to confirm 'this is the layer I want to save'."
+                "docker_commit to confirm 'this is the layer I want to save'. "
+                "Containers with many package installs or cache dirs can have "
+                "tens of thousands of changed paths (2MB+ payload) — pass "
+                "summary=true for counts only, or limit=N to cap the path "
+                "lists per kind."
             ),
             "required": {"machine": "string"},
+            "optional": {
+                "summary": (
+                    "bool — default false. When true, returns counts only "
+                    "(empty A/C/D lists) so the agent can peek at layer size "
+                    "without paying for the full path dump."
+                ),
+                "limit": (
+                    "int — caps each per-kind path list at N entries. "
+                    "Sets ``truncated: True`` in the response if any list was "
+                    "clipped; summary counts always reflect the full diff."
+                ),
+            },
             "returns": {
                 "changes": {"A": "list of paths", "C": "list", "D": "list"},
                 "summary": {"added": "int", "changed": "int", "deleted": "int"},
+                "truncated": "bool — only present when limit clipped a list",
             },
         },
         {
@@ -451,13 +480,37 @@ def _inject_admin_info(name: str, entry: dict) -> None:
         }
 
 
-def _with_resolved(resolver_attr: str, action: str):
+def _reject_unknown_params(action: str, params: dict, known: set[str]) -> dict | None:
+    """Return an error dict if ``params`` has keys outside ``known``.
+
+    Used to fail loud instead of silently dropping unrecognised params
+    — the previous behaviour let typos like ``docker_remove(name="x")``
+    fall through and delete the default container because the resolver
+    only reads ``machine``.  Returns ``None`` on success.
+    """
+    unknown = sorted(set(params) - known)
+    if unknown:
+        return {
+            "error": (
+                f"unsupported param(s) for {action}: {', '.join(unknown)}. "
+                "Call action=help(topic=<action>) for the schema."
+            )
+        }
+    return None
+
+
+def _with_resolved(resolver_attr: str, action: str, *, known_params: set[str] | None = None):
     """Decorator: resolve the target machine before calling the handler.
 
     Calls ``self.<resolver_attr>(params, action)``.  If the resolver
     returns an error dict, that dict is propagated as the handler's
     return value.  Otherwise the wrapped handler is invoked with
     ``(self, params, machine, backend)``.
+
+    If ``known_params`` is provided, params outside the set are rejected
+    with an explicit error before any side effects — prevents silent
+    typos like ``docker_remove(name="x")`` from deleting the wrong
+    container (the resolver only reads ``machine``).
 
     Centralises the "isinstance(resolved, dict)" gate that used to
     appear 12 times across docker_commit / stop / start / remove /
@@ -467,6 +520,10 @@ def _with_resolved(resolver_attr: str, action: str):
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(self, params, *args, **kwargs):
+            if known_params is not None:
+                err = _reject_unknown_params(action, params, known_params)
+                if err is not None:
+                    return err
             resolver = getattr(self, resolver_attr)
             resolved = resolver(params, action)
             if isinstance(resolved, dict):
@@ -683,6 +740,18 @@ class SandboxEnv:
     # ---- docker ----
 
     def _op_docker_run(self, params):
+        # Reject cmd / env / ports / workdir / name etc. — they are not
+        # honoured (working_dir is fixed at /workspace, port mappings
+        # undo the network isolation, env is sensitive).  Silently
+        # dropping them let the agent think it had configured the
+        # container.  See docker_backend.create docstring for rationale.
+        err = _reject_unknown_params(
+            "docker_run",
+            params,
+            {"name", "image", "purpose", "shell"},
+        )
+        if err is not None:
+            return err
         err = self._require(params, "name", "image", "purpose")
         if err is not None:
             return {"error": err}
@@ -781,7 +850,7 @@ class SandboxEnv:
     def _op_docker_start(self, params, machine, backend):
         return backend.start(machine).to_response()
 
-    @_with_resolved("_resolve_docker_machine", "docker_remove")
+    @_with_resolved("_resolve_docker_machine", "docker_remove", known_params={"machine"})
     def _op_docker_remove(self, params, machine, backend):
         self._shells.close_all_for_machine(machine)
         result = backend.remove(machine)
@@ -877,9 +946,17 @@ class SandboxEnv:
             timestamps=bool(params.get("timestamps", False)),
         )
 
-    @_with_resolved("_resolve_docker_machine", "docker_diff")
+    @_with_resolved(
+        "_resolve_docker_machine",
+        "docker_diff",
+        known_params={"machine", "summary", "limit"},
+    )
     def _op_docker_diff(self, params, machine, backend):
-        return backend.diff(machine)
+        return backend.diff(
+            machine,
+            summary=bool(params.get("summary", False)),
+            limit=params.get("limit"),
+        )
 
     @_with_resolved("_resolve_docker_machine", "docker_stats")
     def _op_docker_stats(self, params, machine, backend):
