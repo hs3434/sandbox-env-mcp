@@ -6,6 +6,12 @@ MCP server that gives AI agents a real working environment: persistent
 shells, a filesystem, and multi-machine management — backed by Docker
 containers or remote SSH hosts.
 
+> This is the lightweight, published tool.  A platform-grade rewrite
+> (resource model, async handle ledger, companion daemon, snapshot and
+> policy scaffolding) lives at
+> [agent-sandbox](https://github.com/hs3434/agent-sandbox) (Go) and
+> shares the same design lineage.
+
 ## Features
 
 - **Persistent shells** — stateful bash or PowerShell sessions that
@@ -140,7 +146,7 @@ Available when `[ssh.targets]` is configured.
 
 | Tool | Key params | Highlights |
 |------|-----------|------------|
-| `file_read` | `path`, `offset`, `limit` | Line-numbered.  Rejects files > 50 KB with a hint. |
+| `file_read` | `path`, `offset`, `limit` | Line-numbered.  Rejects files > 1 MB with a hint. |
 | `file_write` | `path`, `content` | Atomic (temp + rename), auto-creates parent dirs, post-write verification. |
 | `file_patch` | `path`, `old_string`, `new_string` (replace mode) or `patch` (unified diff) | Fuzzy matching.  Preserves BOM and line endings. |
 | `file_search` | `pattern`, `search_type`, `path`, `file_glob`, `limit` | Powered by ripgrep.  Results sorted by modification time. |
@@ -186,7 +192,8 @@ name = "admin"
 default_max_output = 50000
 
 [files]
-max_file_size = 51200
+max_file_size = 1048576        # 1 MB (read/patch cap)
+write_max_file_size = 102400   # 100 KB (file_write cap)
 ```
 
 ## Backends

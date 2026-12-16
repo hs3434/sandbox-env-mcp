@@ -2,6 +2,10 @@
 
 为 AI agent 提供真实工作环境的 MCP server：持久化 shell、文件系统访问、多机管理 — 底层基于 Docker 容器或 SSH 远程主机。
 
+> 本仓库是轻量发布版。平台级重写版（资源模型、async 句柄账本、伴生服务、
+> 快照/策略骨架）见 [agent-sandbox](https://github.com/hs3434/agent-sandbox)（Go），
+> 两者共享同一设计谱系。
+
 ## 特性
 
 - **持久化 shell** — 有状态的 bash / PowerShell 会话，跨工具调用保持环境（变量、venv、工作目录）。
@@ -124,7 +128,7 @@ SSH 模式需要 `openssh-client`。
 
 | 工具 | 关键参数 | 亮点 |
 |------|----------|------|
-| `file_read` | `path`、`offset`、`limit` | 带行号输出。超过 50 KB 的文件返回提示。 |
+| `file_read` | `path`、`offset`、`limit` | 带行号输出。超过 1 MB 的文件返回提示。 |
 | `file_write` | `path`、`content` | 原子写入（临时文件 + 重命名），自动创建父目录，写入后验证。 |
 | `file_patch` | `path`、`old_string`、`new_string`（替换模式）或 `patch`（unified diff） | 模糊匹配。保留 BOM 和行尾格式。 |
 | `file_search` | `pattern`、`search_type`、`path`、`file_glob`、`limit` | 基于 ripgrep。结果按修改时间排序。 |
@@ -169,7 +173,8 @@ name = "admin"
 default_max_output = 50000
 
 [files]
-max_file_size = 51200
+max_file_size = 1048576        # 1 MB（读/patch 上限）
+write_max_file_size = 102400   # 100 KB（file_write 上限）
 ```
 
 ## 后端
