@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 
@@ -394,6 +395,16 @@ _AUDIT_QUERY_TOOL_DEFINITION = {
 class SandboxServer:
     """Core sandbox MCP server logic (transport-agnostic)."""
 
+    # Reaper thread poll interval.  Child processes that die on their own
+    # (expired ControlPersist mux masters, network-dropped session ssh
+    # processes) stay unreaped by every explicit code path — subprocess.run
+    # only waits for the processes it directly spawned — so a background
+    # loop is the only sweeper.  When this process is PID 1 (container
+    # ENTRYPOINT without an init), unreaped children accumulate forever;
+    # on a bare host they linger until the process restarts and reparents
+    # them to init.  Either way the poller reaps them within a second.
+    _REAPER_INTERVAL = 1.0
+
     def __init__(self, audit: AuditLogger | None = None):
         self.machines = TargetRegistry()
         self.shells = ShellRegistry()
@@ -402,6 +413,7 @@ class SandboxServer:
         self.sandbox_env = SandboxEnv(
             self.machines, self.shells, self._docker_backend, self._ssh_backend
         )
+        self._start_zombie_reaper()
         # Look up DEFAULT_AUDIT_LOGGER via the module each time, not via
         # a captured ``from X import Y`` binding — main_http() calls
         # reset_default_logger() which rebinds the global; an imported
@@ -426,6 +438,37 @@ class SandboxServer:
         # ``DockerBackend.create`` detects it and applies the god-mode
         # mount layout automatically — no special-casing needed here.
         self._provision_default_machine()
+
+    def _start_zombie_reaper(self) -> None:
+        """Reap orphaned child processes on a background thread.
+
+        ControlPersist mux masters and network-dropped session ssh
+        processes die on their own; nothing in the request paths waits
+        for them (``subprocess.run`` only reaps what it directly
+        spawned), so they linger as zombies under this process.  When
+        this process is PID 1 (container ENTRYPOINT without an init)
+        nothing else will ever reap them — the observed leak was 54
+        zombies over 87 days.  The poller is a daemon thread: it never
+        blocks shutdown, and ``WNOHANG`` means each tick is instant.
+        """
+        if not hasattr(os, "waitpid"):
+            return  # non-posix platform (windows): no zombies by design
+
+        def _reap_loop() -> None:
+            while True:
+                try:
+                    while True:
+                        pid, _ = os.waitpid(-1, os.WNOHANG)
+                        if pid == 0:
+                            break
+                except ChildProcessError:
+                    pass  # no children at all right now
+                except OSError:
+                    pass  # interrupted / transient — next tick retries
+                time.sleep(self._REAPER_INTERVAL)
+
+        thread = threading.Thread(target=_reap_loop, name="zombie-reaper", daemon=True)
+        thread.start()
 
     def _provision_default_machine(self) -> None:
         """Create the configured default machine at startup (opt-in).
