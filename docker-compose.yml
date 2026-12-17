@@ -72,6 +72,10 @@ services:
     container_name: sandbox-mcp
     restart: unless-stopped
     network_mode: host
+    # tini as PID 1: reaps children the server's own poller can't see
+    # (defense in depth — the in-process zombie reaper is the primary
+    # fix; this keeps the container clean even on older images)
+    init: true
     # ports:  # host network mode — no need for port mapping
     #   - "${SANDBOX_MCP_PORT:-8010}:${SANDBOX_MCP_PORT:-8010}"
 
